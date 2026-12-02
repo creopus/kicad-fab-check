@@ -118,7 +118,7 @@ def resolve(cfg, design):
         if ref.get(key):
             ref[key] = ab(ref[key], rd)
     runs_root = os.environ.get("FAB_CHECK_RUNS") or os.path.join(os.path.expanduser("~"), "fab-check-runs")
-    cfg["out"] = ab(cfg["out"]) if cfg.get("out") else os.path.join(runs_root, cfg["name"])
+    cfg["out"] = ab(cfg["out"]) if cfg.get("out") else os.path.normpath(os.path.join(runs_root, cfg["name"]))
     return cfg
 
 
