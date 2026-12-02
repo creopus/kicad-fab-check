@@ -1,0 +1,138 @@
+# kicad-fab-check
+
+Check a KiCad board against the manufacturing files it should reproduce.
+
+Whenever a design is converted to KiCad, redrawn in it, or edited before a new release, the same question comes up:
+does the KiCad board still make the board that the released files describe? kicad-fab-check exports the board's own
+fabrication files with KiCad 10 and compares them with the reference files: every Gerber layer, every hole and slot,
+and, where there are references for them, the netlist and the placement. A run ends in a gate that passes when the
+two agree, or when every difference left has a stated reason.
+
+It comes with a [Claude Code](https://claude.com/claude-code) skill that sets up a check, runs it, and goes through the
+report with you.
+
+## What it checks
+
+| Check | Against | How |
+| --- | --- | --- |
+| Drill | Excellon files | Every round hole and slot: position, size, plating |
+| Layers | Gerber files: copper, mask, paste, silkscreen, any other layer | Both files rasterised in one frame at 0.01 mm per pixel; every difference from 0.03 mm wide is explained by a rule or by the design file, or listed with its place, size and which file has it |
+| Netlist | An IPC-D-356 or IPC-D-356A netlist (optional) | Pins, nets as pin sets (renamed, split, merged), vias, unplated holes |
+| Placement | A pick-and-place file (optional) | Parts, side, position, rotation |
+| Tiny copper | KiCad's own files | Copper features under 0.01 mm, which no fab can make; in a converted design they usually stand in for something the import could not represent |
+
+The two sets of files are put in one frame from the drill: the shift that brings the board's holes onto the
+reference's is found from the holes themselves and checked against every one of them. KiCad then exports from a copy
+of the board whose drill and place origin carries that shift, so its files and the reference's line up exactly, in
+the report and in a Gerber viewer.
+
+## How a difference is judged
+
+A difference is not a fault when:
+
+- it lies wholly inside a drilled hole or slot, on a copper or mask layer: the drill removes it;
+- it is a corner of a rectangular pad's mask opening, which KiCad rounds by its mask expansion and other tools may
+  leave square;
+- the reference draws the board outline on every layer (`outline_on_all_layers`), and it lies along the outline;
+- the design file explains it, with the reason.
+
+Everything else is listed in the report. A layer can be given a tolerance (a presence check for features drawn
+slightly differently, such as lettering from another font renderer) or be reported without deciding the gate, each
+with the reason in the design file. Neither is a way to make a run pass: an explanation says what a difference is and
+why it is not a fault, with evidence from both files.
+
+The report says which difference is which, and `--review` builds a folder for checking the layers by eye in KiCad's
+Gerber viewer: each reference layer next to KiCad's, launchers, the difference images, and every difference with its
+place ([lib/review.md](lib/review.md) gives the method).
+
+## Use it with Claude Code
+
+```
+git clone https://github.com/creopus/kicad-fab-check
+cd kicad-fab-check
+claude
+```
+
+Then ask, for example, "check my KiCad board in D:\designs\widget against the Gerbers in D:\designs\widget\release",
+or type `/kicad-fab-check`. The skill ([.claude/skills/kicad-fab-check/SKILL.md](.claude/skills/kicad-fab-check/SKILL.md))
+checks your tools, asks what the board and the reference files are and under which licence, writes the design file,
+runs the check, and goes through the report and the review with you.
+
+## Use it by hand
+
+You need:
+
+- KiCad 10.0 (tested with 10.0.8);
+- Python 3.11 or newer with the packages in `requirements.txt`, best in a virtual environment (`python -m venv .venv`,
+  activate it, `pip install -r requirements.txt`). The commands run Python with `-I`, which ignores packages
+  installed with `pip install --user`.
+
+`python -I lib/kicad_paths.py` shows which KiCad programs the tool finds; set `KICAD_CLI` or `GERBVIEW` to point it
+elsewhere.
+
+Write a design file for your board (every key is in [docs/design-file.md](docs/design-file.md); the example is a
+complete one) and run:
+
+```
+python -I check.py design.toml --review
+```
+
+The run writes `report.md`, `report.json`, the difference images and the review folder to
+`~/fab-check-runs/<name>` (`$FAB_CHECK_RUNS` moves them). It only reads the board and the reference files.
+
+## Example: STM32MP257F-EV1
+
+[examples/mb1936/design.toml](examples/mb1936/design.toml) checks the KiCad project of STMicroelectronics'
+STM32MP257F-EV1 evaluation board (MB1936 Rev E: 6 layers, 806 fitted parts), a community conversion published at
+[creopus/stm32mp257f-ev1-kicad](https://github.com/creopus/stm32mp257f-ev1-kicad), against ST's own Rev E
+manufacturing files from st.com. The design and the files are ST's, under ST's Open Platform License Agreement; the
+design file says how to get them. The run takes about 6 minutes:
+
+```
+cd examples/mb1936
+python -I ../../check.py design.toml --review
+```
+
+What it finds (December 2026, KiCad 10.0.8):
+
+| Check | Result |
+| --- | --- |
+| Alignment | All 2,417 of the board's holes land on ST's |
+| Drill | Identical: 2,417 holes and 13 slots |
+| Masks | Identical, apart from differences the rules explain: ST's outline, 9 square pad corners that KiCad rounds, and 6 openings that lie inside non-plated holes |
+| Pastes | Identical, apart from ST's outline |
+| Placement | All 806 parts on the same side and turned the same way. 11 connectors whose position ST gives as the centre of their pins and KiCad as their footprint origin are explained in the design file; 5 more (CN1, CN25, SB1 to SB3) sit away from both and are listed |
+| Copper | 0.12 to 0.75 % of each layer's copper area differs. The project's pours were refilled in KiCad, which fills them by its own rules: the largest differences are pour fingers that ST's pours fill and KiCad's do not, and pour edges round holes, cut-outs and keep-outs. Every difference is listed |
+| Silkscreen | The lettering differs: KiCad shapes the text with its own font renderer |
+
+The gate does not pass, and that is what the example is for: the check confirms everything that matches, and shows
+exactly where a converted board still differs from the original and by how much.
+
+## Your own designs
+
+- Everything runs on your computer, and the tool uploads nothing. Runs go to `~/fab-check-runs/<name>`, outside the
+  repository, and `examples/*/inputs/` is ignored by git.
+- Keep run folders out of synced folders (OneDrive, Dropbox, iCloud Drive): each run clears the previous one.
+- Claude Code sends what it reads (reports, command output, any file it opens) to the model as part of the
+  conversation. Check your organisation's rules and your Claude data settings before using the skill on a design
+  under NDA. The tool itself needs no model: you can run it by hand.
+
+## Limitations
+
+- Tested with KiCad 10.0.8 on Windows 11. The macOS and Linux paths in `lib/kicad_paths.py` are not tested yet.
+- The two sets of files must differ by a shift only: a reference that is mirrored or rotated is not aligned, and the
+  run says so (few holes match).
+- A reference layer drawn as a negative (the film draws the clearances and the copper is what is left) is compared as
+  it is drawn, so it does not match; such layers are not supported yet.
+- Excellon files must declare their tools (`T1C0.35`). An older kind of drill file that gives its hole sizes only in
+  comments, and changes tools with program stops, is not read yet.
+- Pours are compared as stored in the board. KiCad fills a pour by its own rules, so a pour KiCad refilled differs from
+  another tool's pour along its edges; the check lists those differences like any other.
+- The layer check reports differences from 0.03 mm wide at the default resolution; thinner ones are drawing noise to
+  it. The review by eye is there for what the check cannot judge.
+
+## Licence
+
+[Apache License 2.0](LICENSE); see also [NOTICE](NOTICE). No design files are included.
+
+Found a board it judges wrongly? Open an issue, with a public design that shows it.

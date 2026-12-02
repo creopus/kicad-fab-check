@@ -1,0 +1,50 @@
+# STMicroelectronics' STM32MP257F-EV1 evaluation board (MB1936 Rev E, 6 layers): its KiCad project, a community
+# conversion, checked against ST's own Rev E manufacturing files. The design and the manufacturing files are ST's
+# Reference Material, under ST's Open Platform License Agreement (https://www.st.com/opla); none of it is in this
+# repository.
+#
+# Get the inputs:
+#   git clone https://github.com/creopus/stm32mp257f-ev1-kicad inputs/stm32mp257f-ev1-kicad
+#   git -C inputs/stm32mp257f-ev1-kicad checkout e6a0f4e
+#   ST's manufacturing files for MB1936 Rev E (Gerber, drill and assembly files), from the STM32MP257F-EV1 page on
+#   st.com: put their Gerber and Assembly folders in inputs/st-fab
+# Run:  python -I ../../check.py design.toml --review
+# Paths are relative to this file.
+name = "mb1936"
+title = "STM32MP257F-EV1 (MB1936 Rev E)"
+board = "inputs/stm32mp257f-ev1-kicad/MB1936.kicad_pcb"
+variant = "MP257F_X"                    # the variant ST's placement file is for
+
+[reference]
+dir = "inputs/st-fab"
+drill = ["Gerber/MB1936E-RoundHoles-Plated.TXT", "Gerber/MB1936E-RoundHoles-NonPlated.TXT",
+         "Gerber/MB1936E-SlotHoles-Plated.TXT", "Gerber/MB1936E-SlotHoles-NonPlated.TXT"]
+placement = "Assembly/MB1936E_PickandPlace.txt"
+outline_on_all_layers = true            # ST's Gerbers draw the board outline on every layer
+
+[reference.layers]
+"F.Cu" = "Gerber/MB1936E.GTL"
+"In1.Cu" = "Gerber/MB1936E.G1"
+"In2.Cu" = "Gerber/MB1936E.G2"
+"In3.Cu" = "Gerber/MB1936E.G3"
+"In4.Cu" = "Gerber/MB1936E.G4"
+"B.Cu" = "Gerber/MB1936E.GBL"
+"F.Mask" = "Gerber/MB1936E.GTS"
+"B.Mask" = "Gerber/MB1936E.GBS"
+"F.Paste" = "Assembly/MB1936E.GTP"
+"B.Paste" = "Assembly/MB1936E.GBP"
+"F.SilkS" = "Gerber/MB1936E.GTO"
+"B.SilkS" = "Gerber/MB1936E.GBO"
+
+[reference.tolerance]
+# lettering drawn by two different font renderers: ink counts as missing only with nothing of the other file
+# within 0.15 mm
+"F.SilkS" = 0.15
+"B.SilkS" = 0.15
+
+[[explain]]
+check = "placement"
+parts = ["CN2", "CN9", "CN11", "CN13", "CN15", "CN16", "CN17", "CN18", "CN19", "CN20", "CN21"]
+reason = """\
+    ST's placement file gives these connectors' position as the centre of the box round their pins (to within \
+    1 um), KiCad as their footprint origin: the same place, measured from another point"""

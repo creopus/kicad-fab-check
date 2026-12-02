@@ -1,0 +1,10 @@
+kicad-fab-check
+Copyright 2026 Creopus AI Private Limited
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This project is independent. It is not affiliated with or endorsed by the KiCad project or by the owners of the
+example design. KiCad is named only to say which program's files the tool exports and reads.
+
+No design files are included. The example names where its design and its manufacturing files are published and
+under which licence; each user gets the files from there.
