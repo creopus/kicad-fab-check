@@ -23,10 +23,37 @@ report with you.
 | Tiny copper | KiCad's own files | Copper features under 0.01 mm, which no fab can make; in a converted design they usually stand in for something the import could not represent |
 | KiCad DRC | The board | A second opinion that does not decide the gate: KiCad's own check of the copper against the board's own nets, its unconnected items and shorts, with the project's own rules and without the violations it excludes as reviewed |
 
-The two sets of files are put in one frame from the drill: the shift that brings the board's holes onto the
-reference's is found from the holes themselves and checked against every one of them. KiCad then exports from a copy
-of the board whose drill and place origin carries that shift, so its files and the reference's line up exactly, in
-the report and in a Gerber viewer.
+## What a run does
+
+1. **Align.** KiCad exports the board's drill, and the run finds the shift that brings its holes onto the reference's.
+   It reports how many holes land; nearly all should.
+2. **Export.** KiCad exports from a copy of the board whose drill and place origin carries that shift, so everything
+   lands in the reference's coordinates and lines up exactly, in the report and in a Gerber viewer:
+   - Gerbers for every mapped layer, plus the outline;
+   - the drill files;
+   - the position file, when there's a reference placement file;
+   - the IPC-D-356 netlist, when there's a reference netlist.
+3. **Drill.** Every round hole and slot is compared: position, size and plating.
+4. **Layers.** Each mapped layer is drawn from both files at 0.01 mm per pixel. Every difference at least 0.03 mm wide
+   is explained by a rule, explained in the design file, or listed with its place. The rules cover copper inside a
+   drilled hole, rounded mask corners, and the reference's outline drawn on every layer.
+5. **Connectivity.** Runs when every copper layer is mapped and all holes go through the board; otherwise the report
+   says why it was left out.
+   - Both sets' copper is joined layer to layer through each set's own plated holes.
+   - Lost connections, shorts and copper on another group are listed.
+   - A finding that depends on a one- or two-pixel gap or neck is marked uncertain.
+   - Each unexplained copper difference from step 4 is marked "changes a connection" or "connectivity unchanged".
+6. **Netlist.** Only with a reference netlist (IPC-D-356 or ODB++). Compares pins, nets as sets of pins, and vias with
+   their nets.
+7. **Placement.** Only with a reference pick-and-place file. Compares parts, side, position and rotation.
+8. **Tiny copper.** KiCad's own Gerbers are searched for copper features under 0.01 mm, which no fab can make.
+9. **KiCad DRC.** KiCad's own check, with the project's rules and without its reviewed exclusions. It reports
+   unconnected items and shorts.
+10. **Gate and report.**
+    - The gate passes only if steps 3 to 8 all agree or are explained. The DRC in step 9 is reported but doesn't
+      count.
+    - The run writes `report.md` and `report.json`.
+    - With `--review`, it also builds the folder for checking the layers by eye in GerbView.
 
 ## How a difference is judged
 
