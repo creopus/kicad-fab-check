@@ -9,7 +9,9 @@ board (kicad-cli pcb export ipcd356) with the reference checks connectivity and 
           when it is alone on its net with no via (tools name such nets differently)
   vias    the same positions and drills, each on the corresponding net
   holes   unplated holes at the same positions with the same drills
-Pads without a pin (fiducials, which some tools leave out) are counted, not compared.
+Pads without a pin (fiducials, which some tools leave out) are counted, not compared. Drills are compared in the
+English format's unit (0.0001 in), so a netlist in other units (an ODB++ job's, read by lib/odb.py) compares too.
+A reference that lists no unplated holes (an ODB++ job) leaves them to the drill check.
 
 The files' pin field holds 4 characters, so a longer pin name ("20-22") is cut short ("20-2").
 
@@ -122,8 +124,10 @@ def _multiset_diff(a, b, key_a, key_b, tol=TOL_NM):
 
 
 def compare(ref_path, board_path, examples=6):
-    """(ok, lines): the board's netlist against the reference netlist"""
-    ref, brd = read(ref_path), read(board_path)
+    """(ok, lines): the board's netlist against the reference netlist; each a path, or what read() (or
+    lib/odb.py's read()) returns"""
+    ref = ref_path if isinstance(ref_path, dict) else read(ref_path)
+    brd = board_path if isinstance(board_path, dict) else read(board_path)
     sp, sv, sh, so = kinds(ref)
     cp, cv, ch, co = kinds(brd)
     lines, ok = [], True
@@ -181,10 +185,10 @@ def compare(ref_path, board_path, examples=6):
 
     # vias: position and drill, then net
     def shifted(r):
-        return (r["x"] + ox, r["y"] + oy, r["drill"])
+        return (r["x"] + ox, r["y"] + oy, round(r["drill"] / TOL_NM))
 
     def plain(r):
-        return (r["x"], r["y"], r["drill"])
+        return (r["x"], r["y"], round(r["drill"] / TOL_NM))
     pairs, only_sv, only_cv = _multiset_diff(sv, cv, shifted, plain)
     wrong_net = [(a, b) for a, b in pairs
                  if norm(a["net"]) != norm(b["net"]) and net_map.get(a["net"]) != b["net"] and (a["net"] or b["net"])]
@@ -203,14 +207,17 @@ def compare(ref_path, board_path, examples=6):
     lines += [f"   via at ({b['x'] / 1e6:.4f}, {b['y'] / 1e6:.4f}) mm: reference net {a['net']!r}, board {b['net']!r}"
               for a, b in wrong_net[:examples]]
     # unplated holes
-    pairs, only_sh, only_ch = _multiset_diff(sh, ch, shifted, plain)
-    ok &= not (only_sh or only_ch)
-    lines.append(f"unplated holes: reference {len(sh)}, board {len(ch)}; same position and drill {len(pairs)}, "
-                 f"only in the reference {len(only_sh)}, only on the board {len(only_ch)}")
-    lines += [f"   hole only in the reference at ({r['x'] / 1e6:.4f}, {r['y'] / 1e6:.4f}) mm, drill {r['drill'] / 1e6:.3f}"
-              for r in only_sh[:examples]]
-    lines += [f"   hole only on the board at ({r['x'] / 1e6:.4f}, {r['y'] / 1e6:.4f}) mm, drill {r['drill'] / 1e6:.3f}"
-              for r in only_ch[:examples]]
+    if not (ref.get("has_holes", True) and brd.get("has_holes", True)):
+        lines.append("unplated holes: not compared (the reference netlist lists none; the drill check compares them)")
+    else:
+        pairs, only_sh, only_ch = _multiset_diff(sh, ch, shifted, plain)
+        ok &= not (only_sh or only_ch)
+        lines.append(f"unplated holes: reference {len(sh)}, board {len(ch)}; same position and drill {len(pairs)}, "
+                     f"only in the reference {len(only_sh)}, only on the board {len(only_ch)}")
+        lines += [f"   hole only in the reference at ({r['x'] / 1e6:.4f}, {r['y'] / 1e6:.4f}) mm, drill "
+                  f"{r['drill'] / 1e6:.3f}" for r in only_sh[:examples]]
+        lines += [f"   hole only on the board at ({r['x'] / 1e6:.4f}, {r['y'] / 1e6:.4f}) mm, drill "
+                  f"{r['drill'] / 1e6:.3f}" for r in only_ch[:examples]]
     lines.append(f"pads without a pin (fiducials; not compared): reference {len(so)}, board {len(co)}")
     return ok, lines
 

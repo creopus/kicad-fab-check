@@ -16,6 +16,8 @@ licence.
 | `board` | The KiCad board (`.kicad_pcb`). Only read: the run works on a copy |
 | `variant` | The design variant the reference files are for. Passed to KiCad's Gerber and position exports; the position file then leaves out the parts the variant does not fit |
 | `out` | Another run folder. The default runs root is `$FAB_CHECK_RUNS`, or `~/fab-check-runs`. Keep it out of synced folders (OneDrive, Dropbox, iCloud Drive): each run clears the previous one. A folder this tool did not make is never cleared |
+| `connectivity` | `false` to leave out the connectivity check (default `true`). It needs a reference file for every copper layer of the board, and works on boards whose holes all go through the board |
+| `kicad_drc` | `false` to leave out KiCad's own design rule check, which the report shows as a second opinion that does not decide the gate (default `true`) |
 
 ## `[reference]`
 
@@ -23,7 +25,8 @@ licence.
 | --- | --- |
 | `dir` | The folder holding the reference files |
 | `drill` | The Excellon drill files: a list of paths, or of `{file = "...", plated = false}` tables. Without `plated`, a file is non-plated when its header says `FileFunction,NonPlated` or its name contains `NonPlated`, `non-plated` or `NPTH` |
-| `netlist` | An IPC-D-356 or IPC-D-356A netlist (optional) |
+| `netlist` | The reference's netlist (optional): an IPC-D-356 or IPC-D-356A file, or an ODB++ job (a `.tgz`, `.tar`, `.zip` or a folder), whose components' pins and vias are read with their nets |
+| `odb_step` | The step to read from an ODB++ job that has several (default: the one called `pcb`, or the only one) |
 | `placement` | A pick-and-place file (optional): CSV, tab-separated, or columns aligned under a header row |
 | `placement_columns` | The pick-and-place file's column names, when the reader does not recognise them: `{ref = "...", x = "...", y = "...", rot = "...", side = "..."}` (any of these) |
 | `placement_units` | `"mm"`, `"mil"` or `"in"`, when the file does not say |
@@ -31,6 +34,7 @@ licence.
 | `offset` | `[dx, dy]` in mm: reference coordinates = KiCad's absolute plot coordinates + this. Normally left out: the run finds it from the drill holes |
 | `outline_on_all_layers` | `true` when the reference draws the board outline on every layer (some Gerber setups do): a reference-only difference within 0.3 mm of KiCad's outline is then explained |
 | `px_per_mm` | Raster resolution (default 100, that is 0.01 mm per pixel; a difference from 3 pixels wide is reported) |
+| `connectivity_px_per_mm` | Raster resolution of the connectivity check (default: `px_per_mm`). A coarser grid takes less time and memory on a large board; a gap or neck up to two pixels wide is at its limit |
 
 ## `[reference.layers]`
 

@@ -22,6 +22,14 @@ def _gerbview():
     return mod.gerbview()
 
 
+def counted(c):
+    """a connectivity result's findings in words, as check.py writes them"""
+    n = lambda k: len(c[k])
+    return (f"{n('lost')} lost connection{'' if n('lost') == 1 else 's'}, {n('shorts')} short"
+            f"{'' if n('shorts') == 1 else 's'}, {n('moved')} piece{'' if n('moved') == 1 else 's'} of copper on another "
+            "group")
+
+
 def viewer(x, y):
     """a point as GerbView's status bar shows it: y counted downward"""
     return round(x, 3), round(-y, 3) + 0.0
@@ -85,13 +93,30 @@ def build(out, report, ours, ref, k_drill, order):
     for lay, x in layers.items():
         dm += [f"## {lay}", "", f"{x['patches']} differences; {x['unexplained_count']} unexplained"
                + ("" if x["gated"] else f" (reported, not gated: {x['report_only']})"), ""]
-        rows = [(p, "**unexplained**") for p in x["unexplained"]] + [(p, p["reason"]) for p in x.get("explained_patches", [])]
+        rows = [(p, "**unexplained**" + (f", **{p['connectivity']}**" if p.get("connectivity") == "changes a connection"
+                                          else f", {p['connectivity']}" if p.get("connectivity") else ""))
+                for p in x["unexplained"]] + [(p, p["reason"]) for p in x.get("explained_patches", [])]
         if rows:
             dm += ["| # | Kind | Centre x, y | Size mm | Area mm2 | Why |", "|---|---|---|---|---|---|"]
             for i, (p, why) in enumerate(rows, 1):
                 vx, vy = viewer(*p["centre_mm"])
                 dm.append(f"| {i} | {p['kind']} | {vx}, {vy} | {p['size_mm'][0]} x {p['size_mm'][1]} | "
                           f"{p['area_mm2']} | {why} |")
+            dm.append("")
+    conn = report["checks"].get("connectivity")
+    if conn and conn.get("ok") is not None:
+        dm += ["## Connectivity", "",
+               "same: every end point joined as in the reference" if conn["ok"] else
+               f"{counted(conn)}, {len(conn['only_at_the_grid_limit'])} more at the limit of the grid. The end "
+               "points involved are in report.md (coordinates there are the Gerber files', y up). The copper "
+               "differences that change a connection:", ""]
+        if conn["patches"]:
+            dm += ["| # | Layer | Kind | Centre x, y | Size mm | Effect |", "|---|---|---|---|---|---|"]
+            for i, p in enumerate(conn["patches"], 1):
+                b = p["box_mm"]
+                vx, vy = viewer((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+                dm.append(f"| {i} | {p['layer']} | {p['kind']} | {vx}, {vy} | {b[2] - b[0]:.3f} x {b[3] - b[1]:.3f} | "
+                          f"{p['effect']} |")
             dm.append("")
     open(os.path.join(kit, "differences.md"), "w", encoding="utf-8").write("\n".join(dm) + "\n")
 
@@ -105,9 +130,15 @@ def build(out, report, ours, ref, k_drill, order):
             line = (f"- **{lay}:** {x['patches']} differences, {x['unexplained_count']} unexplained"
                     + (f" ({x['unexplained_area_mm2']} mm2)" if x["unexplained_count"] else "") + ".")
             line += "".join(f" {e['patches']} explained: {e['reason']}." for e in x["explained"])
+            if x.get("unexplained_count") and "changes_a_connection" in x:
+                line += (f" {x['changes_a_connection']} of the unexplained change a connection." if
+                         x["changes_a_connection"] else " None of the unexplained changes a connection.")
         if not x["gated"]:
             line += f" Reported, not gated: {x['report_only']}"
         found.append(line)
+    if conn and conn.get("ok") is not None:
+        found.append("- **Connectivity:** " + ("every end point joined as in the reference." if conn["ok"] else
+                                               counted(conn) + "."))
     files = [f"| `1 Overlay - every layer (reference, then KiCad){LAUNCHER}` | Opens every pair in GerbView |",
              f"| `2 Reference only - every layer{LAUNCHER}` | The reference's files alone |",
              f"| `3 KiCad only - every layer{LAUNCHER}` | KiCad's files alone |",
