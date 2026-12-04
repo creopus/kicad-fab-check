@@ -1,13 +1,14 @@
 ---
 name: kicad-fab-check
-description: Check a KiCad board against the manufacturing files it should reproduce (Gerber layers, Excellon drill, an IPC-D-356 netlist, a pick-and-place file), and review the differences by eye. Use when someone wants to verify a KiCad design against released fabrication files, check a converted or redrawn board, or confirm that a release still matches its KiCad source.
+description: Check a KiCad board against the manufacturing files it should reproduce (Gerber layers, Excellon drill, a netlist in IPC-D-356 or ODB++, a pick-and-place file), including which pads and holes the copper joins, and review the differences by eye. Use when someone wants to verify a KiCad design against released fabrication files, check a converted or redrawn board, or confirm that a release still matches its KiCad source.
 ---
 
 # Check a KiCad board against its manufacturing files
 
 This repository exports a KiCad board's own fabrication files with KiCad 10 and compares them with reference files:
-every layer, every hole and slot and, where there are references for them, the netlist and the placement. A run ends
-in a gate that passes only when the two agree, or when every difference left is explained with a reason.
+every layer, every hole and slot, which pads and holes the copper joins and, where there are references for them, the
+netlist and the placement. A run ends in a gate that passes only when the two agree, or when every difference left is
+explained with a reason.
 
 The tool does the exporting and the comparing. Your part: find out what the board and the reference files are, write
 the design file, run the check, read its report, and work through what it found with the user. Run every command from
@@ -40,8 +41,9 @@ review by eye).
 Ask in one message, and skip what the user already said:
 
 - **The KiCad board:** where the `.kicad_pcb` is, and the design variant if there are several.
-- **The reference files:** Gerbers and drill files, and an IPC-D-356 netlist and a pick-and-place file if there are
-  any; where they come from (the design's own release, a fab's package, another revision) and how they were made.
+- **The reference files:** Gerbers and drill files, and a netlist (IPC-D-356, or an ODB++ job) and a pick-and-place
+  file if there are any; where they come from (the design's own release, a fab's package, another revision) and how
+  they were made.
 - **Ownership and licence:** the user's own design, a public design under a licence (which one), or a design under
   NDA or restrictive terms.
 - **What they want:** the gate, a review by eye, or both.
@@ -68,7 +70,7 @@ python -I -c "import numpy, shapely, scipy, PIL"
 | --- | --- |
 | Gerber layers | A Gerber X2 file names its layer in a `%TF.FileFunction` line (`Copper,L1,Top`, `Soldermask,Bot`, `Legend,Top`, `Profile`). Older files: by extension (`.gtl`/`.gbl` top and bottom copper, `.g1`, `.g2`... or `.gp1`... inner layers, `.gts`/`.gbs` mask, `.gtp`/`.gbp` paste, `.gto`/`.gbo` silkscreen, `.gko`/`.gm1` outline) or by name |
 | Drill (Excellon) | `.drl`, `.txt`, `.xln`, `.tap`; plated and non-plated holes often in separate files, round holes and slots sometimes too |
-| Netlist | IPC-D-356 or 356A: `.ipc`, `.356`, `.ipc356` |
+| Netlist | IPC-D-356 or 356A: `.ipc`, `.356`, `.ipc356`; or an ODB++ job (`.tgz`, `.tar`, `.zip`, or a folder holding `steps/<step>/eda/data`), which carries the netlist too |
 | Pick-and-place | a `.csv` or `.txt` table with designator, x, y, rotation and side columns |
 
 Confirm what each file is from its first lines, not from its name alone. Inner layers must be paired in stack order:
@@ -119,6 +121,22 @@ For each difference left, work out which case it is:
 
 Show the user the images you base a conclusion on (`<run>/diff/*.png`). Never claim a pass the report does not show.
 
+**Connectivity.** The run works out which pads and plated holes the copper joins, in the reference's files and in
+KiCad's, and compares the two (`lib/connectivity.py` says how):
+
+- A **lost connection** (joined in the reference, apart on the board) or a **short** (apart in the reference, joined
+  on the board) is a real finding, found either from the end points (pads and holes) or from where the copper lies
+  (a pour refilled on another net). Name the pads involved (the report names them from the netlist when there is
+  one), find the copper differences marked "changes a connection", and show the user both.
+- **Uncertain** findings hang on a gap or neck one or two pixels wide. Look at the place before judging; a finer grid
+  (`connectivity_px_per_mm`) or the review by eye settles it.
+- Each unexplained copper difference is marked **changes a connection** or **connectivity unchanged**. The second is
+  not a pass: a thinner pour still connects but carries less current and heat. With the user's agreement, it may be
+  explained in the design file, citing the connectivity result as the evidence.
+- **KiCad DRC** is a second opinion that does not decide the gate: KiCad's own check of the board's copper against
+  the board's own nets. Some items it lists may be open in the original too (solder jumpers, for example); the
+  connectivity check tells those apart.
+
 ## 7. Review by eye
 
 With `--review` the run builds `<run>/review`. Its README gives the method: the launchers open the reference's layers
@@ -127,7 +145,8 @@ difference the run found with its place. Walk the user through the first pair.
 
 ## 8. Hand over
 
-- Tell the user what the gate says, every difference that was explained and why, and every one that was not.
+- Tell the user what the gate says, every difference that was explained and why, and every one that was not; and
+  whether the copper joins the same pads and holes as the reference's.
 - Point them to `report.md`, the difference images and the review folder.
 - Sharing: only as the design's licence allows; a proprietary or NDA design is not shared at all without its owner's
   permission.

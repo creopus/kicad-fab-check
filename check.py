@@ -3,7 +3,8 @@
 Usage: python -I check.py <design.toml> [--review]
 
 The design file (TOML; docs/design-file.md) names the KiCad board and the reference files: Gerber layers and
-Excellon drill files and, where there are any, an IPC-D-356 netlist and a pick-and-place file. The run
+Excellon drill files and, where there are any, a netlist (IPC-D-356, or the one in an ODB++ job) and a pick-and-place
+file. The run
 
   1 aligns   exports the board's drill with KiCad 10's kicad-cli and finds the shift that brings its holes onto the
              reference's (or takes the design file's offset)
@@ -11,8 +12,11 @@ Excellon drill files and, where there are any, an IPC-D-356 netlist and a pick-a
              and the position file and IPC-D-356 netlist when there are references for them, all in the reference's
              coordinates. The board and the reference files are only read
   3 compares drill: every hole and slot; layers: rasterised at 0.01 mm per pixel, every difference explained by a
-             rule or by the design file, or listed; netlist: pins, nets as pin sets, vias, unplated holes; placement:
-             parts, side, position, rotation; and copper features under 0.01 mm
+             rule or by the design file, or listed; connectivity: which pads and holes the copper joins, in both sets
+             (lib/connectivity.py), each copper difference marked as changing a connection or not; netlist: pins,
+             nets as pin sets, vias, unplated holes; placement: parts, side, position, rotation; copper features under
+             0.01 mm; and, as a second opinion that does not decide the gate, KiCad's own design rule check of the
+             board's copper against its own nets
   4 reports  report.md and report.json in the run folder. The gate passes when every check agrees, apart from
              differences explained with a reason. With --review, a folder for checking the layers by eye in KiCad's
              Gerber viewer (lib/review.md gives the method)
@@ -21,10 +25,12 @@ The run folder is <runs root>/<name>, the runs root being $FAB_CHECK_RUNS or ~/f
 names another (out). Each run clears the previous one; a folder this tool did not make is never cleared.
 """
 import argparse
+import collections
 import datetime
 import glob
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -138,6 +144,121 @@ def clear(out):
     open(os.path.join(out, MARK), "w").write("made by kicad-fab-check; cleared by each run\n")
 
 
+def board_copper(board):
+    """the board's copper layers, top to bottom, from its layer table"""
+    text = open(board, encoding="utf-8").read()
+    names = set(re.findall(r'\(\s*\d+\s+"((?:F|B|In\d+)\.Cu)"\s+(?:signal|power|mixed|jumper)\b', text))
+    return sorted(names, key=layer_order)
+
+
+def drill_sets(holes, slots):
+    """a set of drill files' holes and slots, split by plating, as lib/connectivity.py takes them"""
+    return {"plated_holes": [[x, y, d] for x, y, d, pl in holes if pl],
+            "plated_slots": [[p[0], p[1], q[0], q[1], w] for p, q, w, pl in slots if pl],
+            "npth_holes": [[x, y, d] for x, y, d, pl in holes if not pl],
+            "npth_slots": [[p[0], p[1], q[0], q[1], w] for p, q, w, pl in slots if not pl]}
+
+
+def end_points(drills, layers, cu):
+    """what the connectivity check compares: the reference's plated holes, and the pads it flashes on its outer
+    copper layers (a pad on a plated hole counts once, as the hole)"""
+    ends = [{"x": x, "y": y, "hole": i} for i, (x, y, d) in enumerate(drills["plated_holes"])]
+    grid = collections.defaultdict(list)
+    for x, y, d in drills["plated_holes"]:
+        grid[(round(x), round(y))].append((x, y, d))
+    outer = [(0, cu[0])] + ([(len(cu) - 1, cu[-1])] if len(cu) > 1 else [])
+    for li, lay in outer:
+        seen = set()
+        for x, y, ap in rules.flashes(layers[lay]):
+            k = (round(x / 0.005), round(y / 0.005))
+            on_hole = any(math.hypot(hx - x, hy - y) <= max(0.05, d / 2) for ox in (-1, 0, 1) for oy in (-1, 0, 1)
+                          for hx, hy, d in grid.get((round(x) + ox, round(y) + oy), []))
+            if k in seen or on_hole or ap is None:
+                continue
+            seen.add(k)
+            ends.append({"x": x, "y": y, "layer": li})
+    return ends
+
+
+def name_end_points(ends, net, plated):
+    """name each end point after the netlist's pin under it ("U3.4"), or "via", once the netlist's holes are aligned
+    to the reference's drill; the number named"""
+    recs = [r for r in net["records"] if r["x"] is not None and r["plated"] != "U"]
+    holes = [(r["x"] / 1e6, r["y"] / 1e6, r["drill"] / 1e6) for r in recs if r["drill"] > 0]
+    found = align.best_shift([tuple(h) for h in plated], holes) if holes and plated else None
+    if not found or found[2] < 0.5 * len(holes):
+        return 0
+    dx, dy, _ = found
+    grid = collections.defaultdict(list)
+    for r in recs:
+        nm = (f"via {r['net']}" if r["net"] else "via") if r["ref"] == "VIA" else \
+            (f"{r['ref']}.{r['pin']}" if r["ref"] and r["pin"] else None)
+        if nm:
+            x, y = r["x"] / 1e6 + dx, r["y"] / 1e6 + dy
+            grid[(round(x / 0.05), round(y / 0.05))].append((x, y, nm))
+    n = 0
+    for e in ends:
+        kx, ky = round(e["x"] / 0.05), round(e["y"] / 0.05)
+        near = [(nm.startswith("via"), math.hypot(x - e["x"], y - e["y"]), nm) for ox in (-1, 0, 1) for oy in (-1, 0, 1)
+                for x, y, nm in grid.get((kx + ox, ky + oy), []) if math.hypot(x - e["x"], y - e["y"]) <= 0.05]
+        if near:
+            e["name"] = min(near)[2]
+            n += 1
+    return n
+
+
+def connectivity_lines(c, examples=12):
+    e, g = c["end_points"], c["groups"]
+    lines = [f"end points: {e['used']} ({e['holes']} plated holes, {e['pads']} pads flashed on the outer copper layers;"
+             f" {e.get('named', 0)} named from the netlist); groups of joined copper holding them: reference "
+             f"{g['reference']}, board {g['board']}",
+             f"lost connections: {len(c['lost'])}; shorts: {len(c['shorts'])}; copper on another group: "
+             f"{len(c['moved'])}; found only at the limit of the grid: {len(c['only_at_the_grid_limit'])}; end points "
+             f"with no copper on the board: {c['no_copper_on_board_count']}"]
+    for kind, items, what in (("LOST CONNECTION", c["lost"], "joined in the reference, apart on the board"),
+                              ("SHORT", c["shorts"], "apart in the reference, joined on the board")):
+        for f in items[:examples]:
+            lines.append(f"   {kind} ({what})" + ("" if f["certain"] else "; uncertain: at the limit of the grid") + ":")
+            lines += [f"      {n} end points: {', '.join(p)}" for n, p in zip(f["sizes"], f["parts"])]
+        if len(items) > examples:
+            lines.append(f"   ... and {len(items) - examples} more (report.json lists every one)")
+    for f in c["moved"][:examples]:
+        lines.append("   COPPER ON ANOTHER GROUP (on the board, copper of the group holding the first end points lies "
+                     "where the reference has copper of the group holding the second: "
+                     + ", ".join(f"{lay} {a} mm2" for lay, a in f["area_mm2"].items()) + "):")
+        lines += [f"      {n} end points: {', '.join(p)}" for n, p in zip(f["sizes"], f["parts"])]
+        lines += [f"      the piece in {p['in']} on {p['layer']}: ({p['box_mm'][0]:.3f}, {p['box_mm'][1]:.3f}) to "
+                  f"({p['box_mm'][2]:.3f}, {p['box_mm'][3]:.3f})" for p in f.get("pieces", []) if p.get("box_mm")]
+    for f in c["only_at_the_grid_limit"][:examples]:
+        lines.append(f"   {'LOST CONNECTION' if f['kind'] == 'lost' else 'SHORT'} only when the copper is {f['only_when']}"
+                     " by a pixel (uncertain: at the limit of the grid):")
+        lines += [f"      {n} end points: {', '.join(p)}" for n, p in zip(f["sizes"], f["parts"])]
+    for p in c["patches"][:examples]:
+        b = p["box_mm"]
+        lines.append(f"   {p['layer']}: {p['kind']} copper at ({(b[0] + b[2]) / 2:.3f}, {(b[1] + b[3]) / 2:.3f}), "
+                     f"{b[2] - b[0]:.3f} x {b[3] - b[1]:.3f} mm, {p['effect']}")
+    if len(c["patches"]) > examples:
+        lines.append(f"   ... and {len(c['patches']) - examples} more copper differences that change a connection")
+    if c["no_copper_on_board"]:
+        lines.append("   no copper on the board under: " + ", ".join(c["no_copper_on_board"][:examples])
+                     + (" ..." if c["no_copper_on_board_count"] > examples else ""))
+    lines.append(f"drawn at {c['px_per_mm']:g} pixels per mm; {c['seconds']} s"
+                 + (f"; peak memory {c['peak_mb']} MB" if c.get("peak_mb") else ""))
+    return lines
+
+
+def counted(c):
+    """a connectivity result's findings in words: '1 lost connection, 0 shorts, 2 pieces of copper on another group'"""
+    n = lambda k: len(c[k])
+    return (f"{n('lost')} lost connection{'' if n('lost') == 1 else 's'}, {n('shorts')} short"
+            f"{'' if n('shorts') == 1 else 's'}, {n('moved')} piece{'' if n('moved') == 1 else 's'} of copper on another "
+            "group")
+
+
+def overlaps(a, b, slack=0.01):
+    return a[0] <= b[2] + slack and b[0] <= a[2] + slack and a[1] <= b[3] + slack and b[1] <= a[3] + slack
+
+
 def main():
     ap = argparse.ArgumentParser(description="Check a KiCad board against the manufacturing files it should reproduce.")
     ap.add_argument("design")
@@ -195,9 +316,10 @@ def main():
     board = os.path.join(bdir, stem + ".kicad_pcb")
     text = open(cfg["board"], encoding="utf-8").read()
     open(board, "w", encoding="utf-8", newline="").write(set_aux_origin(text, -dx, dy))
-    pro = os.path.splitext(cfg["board"])[0] + ".kicad_pro"
-    if os.path.exists(pro):
-        shutil.copy2(pro, os.path.join(bdir, stem + ".kicad_pro"))
+    for ext in (".kicad_pro", ".kicad_dru"):            # the project's settings, reviewed exclusions and custom rules
+        src = os.path.splitext(cfg["board"])[0] + ext
+        if os.path.exists(src):
+            shutil.copy2(src, os.path.join(bdir, stem + ext))
     fab = os.path.join(out, "fab")
     os.makedirs(fab)
     layers = sorted(set(ref["layers"]) | {"Edge.Cuts"}, key=layer_order)
@@ -292,10 +414,62 @@ def main():
               + ("" if gated else ", reported only") + f", {res['seconds']} s")
     report["checks"]["layers"] = results
 
-    # netlist
+    # the reference's netlist: IPC-D-356, or the one in an ODB++ job
+    ipc356, net_ref = load("ipc356"), None
     if ref.get("netlist"):
-        ok, lines = load("ipc356").compare(ref["netlist"], ipc)
-        report["checks"]["netlist"] = {"ok": ok, "output": lines}
+        odb = load("odb")
+        net_ref = (odb.read(ref["netlist"], ref.get("odb_step")) if odb.is_job(ref["netlist"])
+                   else ipc356.read(ref["netlist"]))
+
+    # connectivity: which pads and holes the copper joins, in both sets
+    if cfg.get("connectivity", True):
+        cu = board_copper(cfg["board"])
+        unmapped = [lay for lay in cu if lay not in ref["layers"]]
+        layered = [os.path.basename(f) for f in k_drill if not re.search(r"-N?PTH\.drl$", f, re.I)]
+        why_not = (f"the design file maps no reference file to {', '.join(unmapped)}" if unmapped else
+                   f"the board has blind or buried vias ({', '.join(layered)}); only through holes are supported so far"
+                   if layered else "the board has no copper layers" if not cu else None)
+        if why_not:
+            report["checks"]["connectivity"] = {"ok": None, "output": [f"not checked: {why_not}"]}
+            print("== connectivity: not checked |", why_not)
+        else:
+            k_round, k_slots = drill_diff.read(k_drill)
+            drills = {"reference": drill_sets(r_round, r_slots), "board": drill_sets(k_round, k_slots)}
+            ends = end_points(drills["reference"], ref["layers"], cu)
+            named = name_end_points(ends, net_ref, drills["reference"]["plated_holes"]) if net_ref else 0
+            cdir = os.path.join(out, "connectivity")
+            os.makedirs(cdir)
+            job = os.path.join(cdir, "job.json")
+            json.dump({"gbras": os.path.join(LIB, "gbras.py"), "frame": frame,
+                       "px_per_mm": float(ref.get("connectivity_px_per_mm", px)),
+                       "layers": [{"name": lay, "reference": ref["layers"][lay], "board": ours[lay]} for lay in cu],
+                       "drill": drills, "end_points": ends,
+                       "outline": {"gerber": ours["Edge.Cuts"], "band": 0.3} if ref.get("outline_on_all_layers") else None},
+                      open(job, "w", encoding="utf-8"))
+            conn = json.loads(run([sys.executable, "-I", os.path.join(LIB, "connectivity.py"), job]).strip().splitlines()[-1])
+            conn["end_points"]["named"] = named
+            conn["output"] = connectivity_lines(conn)
+            report["checks"]["connectivity"] = conn
+            gate &= conn["ok"]
+            # mark each copper difference: does it change a connection?
+            boxes = collections.defaultdict(list)
+            for p in conn["patches"]:
+                boxes[p["layer"]].append(p["box_mm"])
+            for lay in cu:
+                for p in results.get(lay, {}).get("unexplained", []):
+                    (cx, cy), (w, h) = p["centre_mm"], p["size_mm"]
+                    box = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
+                    p["connectivity"] = ("changes a connection" if any(overlaps(box, b) for b in boxes[lay])
+                                         else "connectivity unchanged")
+                if lay in results:
+                    results[lay]["changes_a_connection"] = sum(p["connectivity"] == "changes a connection"
+                                                               for p in results[lay]["unexplained"])
+            print(f"== connectivity: {'same' if conn['ok'] else 'DIFFERS'} | {conn['output'][1]} ({conn['seconds']} s)")
+
+    # netlist
+    if net_ref:
+        ok, lines = ipc356.compare(net_ref, ipc)
+        report["checks"]["netlist"] = {"ok": ok, "output": lines, "format": net_ref.get("format", "IPC-D-356")}
         gate &= ok
         print("== netlist:", "match" if ok else "DIFFERENCES", "|", lines[0])
 
@@ -315,6 +489,28 @@ def main():
             for t in rules.tiny_features(ours[lay])]
     report["checks"]["tiny_features"] = {"ok": not tiny, "output": tiny or ["none"]}
     gate &= not tiny
+
+    # a second opinion that does not decide the gate: KiCad's own design rule check of the board's copper against its
+    # own nets (pours as stored, not refilled), with the project's own rules and without the violations its designer
+    # reviewed and excluded; positions in the reference's coordinates
+    if cfg.get("kicad_drc", True):
+        dp = os.path.join(bdir, "drc.json")
+        run([KICAD, "pcb", "drc", "--format", "json", "--units", "mm", "--severity-error", "--severity-warning",
+             "-o", dp, board])
+        d = json.load(open(dp, encoding="utf-8"))
+        uncon = d.get("unconnected_items", [])
+        shorts = [v for v in d.get("violations", []) if v.get("type") == "shorting_items"]
+        at = lambda i: f"({i.get('pos', {}).get('x', 0) + dx:.3f}, {dy - i.get('pos', {}).get('y', 0):.3f})"
+        lines = [f"KiCad finds {len(uncon)} unconnected items and {len(shorts)} shorts between nets on the board "
+                 "(the project's own rules; the violations it excludes as reviewed are left out)"]
+        for v in shorts[:10] + uncon[:10]:
+            lines.append(f"   {v.get('type')}: " + "; ".join(f"{i.get('description', '')} at {at(i)}"
+                                                         for i in v.get("items", [])))
+        if len(shorts) > 10 or len(uncon) > 10:
+            lines.append(f"   ... every one is in {os.path.relpath(dp, out)}")
+        report["checks"]["kicad_drc"] = {"ok": None, "gated": False, "unconnected": len(uncon), "shorts": len(shorts),
+                                         "output": lines}
+        print(f"== KiCad DRC (a second opinion, not gated): {len(uncon)} unconnected, {len(shorts)} shorts")
     report["gate"] = gate
     report["seconds"] = round(time.time() - t0)
     json.dump(report, open(os.path.join(out, "report.json"), "w", encoding="utf-8"), indent=1)
@@ -346,14 +542,33 @@ def markdown(r):
             verdict = f"all {x['patches']} differences explained"
         else:
             verdict = f"**{x['unexplained_count']} unexplained** of {x['patches']} differences ({x['unexplained_area_mm2']} mm2)"
+            if "changes_a_connection" in x:
+                verdict += (f"; **{x['changes_a_connection']} change a connection**" if x["changes_a_connection"]
+                            else "; none changes a connection")
         if not x["gated"]:
             verdict += "; reported, not gated"
         md.append(f"| {lay} ({x['kicad_file']} vs {os.path.basename(x['reference_file'])}"
                   + (f", tolerance {x['tolerance_mm']} mm" if x["tolerance_mm"] else "") + f") | {verdict} |")
-    for key, label in (("netlist", "Netlist (IPC-D-356)"), ("placement", "Placement")):
-        if key in c:
-            md.append(f"| {label} | {'match' if c[key]['ok'] else '**differences**'} |")
+    if "connectivity" in c:
+        k = c["connectivity"]
+        if k["ok"] is None:
+            verdict = k["output"][0]
+        elif k["ok"]:
+            verdict = f"same: every one of {k['end_points']['used']} end points joined as in the reference"
+        else:
+            verdict = (f"**{counted(k)}**"
+                       + (f", {len(k['only_at_the_grid_limit'])} more at the limit of the grid"
+                          if k["only_at_the_grid_limit"] else ""))
+        md.append(f"| Connectivity (copper and plated holes) | {verdict} |")
+    if "netlist" in c:
+        md.append(f"| Netlist ({c['netlist'].get('format', 'IPC-D-356')}) | "
+                  f"{'match' if c['netlist']['ok'] else '**differences**'} |")
+    if "placement" in c:
+        md.append(f"| Placement | {'match' if c['placement']['ok'] else '**differences**'} |")
     md.append(f"| Copper features under 0.01 mm | {'none' if c['tiny_features']['ok'] else '**found**'} |")
+    if "kicad_drc" in c:
+        md.append(f"| KiCad DRC, a second opinion (not gated) | {c['kicad_drc']['unconnected']} unconnected, "
+                  f"{c['kicad_drc']['shorts']} shorts |")
     if c["layers"]:
         px = next(iter(c["layers"].values()))["px_per_mm"]
         md += ["", f"Coordinates are the reference files' (mm, y up). Layers are compared at {px:g} pixels per mm; a "
@@ -368,13 +583,18 @@ def markdown(r):
         md.append("")
         for e in x["explained"]:
             md.append(f"- explained, {e['patches']} ({e['area_mm2']} mm2): {e['reason']}")
-        for p in x["unexplained"][:15]:
+        shown = sorted(x["unexplained"], key=lambda p: p.get("connectivity") != "changes a connection")[:15]
+        for p in shown:
             md.append(f"- **{p['kind']}** at ({p['centre_mm'][0]}, {p['centre_mm'][1]}), {p['size_mm'][0]} x "
-                      f"{p['size_mm'][1]} mm, {p['area_mm2']} mm2")
+                      f"{p['size_mm'][1]} mm, {p['area_mm2']} mm2"
+                      + (f"; **{p['connectivity']}**" if p.get("connectivity") == "changes a connection"
+                         else f"; {p['connectivity']}" if p.get("connectivity") else ""))
         if x["unexplained_count"] > 15:
             md.append(f"- ... and {x['unexplained_count'] - 15} more unexplained (report.json lists every one)")
         md.append("")
-    for key, label in (("netlist", "Netlist"), ("placement", "Placement"), ("tiny_features", "Copper features under 0.01 mm")):
+    for key, label in (("connectivity", "Connectivity"), ("netlist", "Netlist"), ("placement", "Placement"),
+                       ("tiny_features", "Copper features under 0.01 mm"),
+                       ("kicad_drc", "KiCad DRC: a second opinion, not gated")):
         if key in c:
             md += [f"## {label}", "", "```"] + c[key]["output"] + ["```", ""]
     md.append(f"Run time {r['seconds']} s.")
